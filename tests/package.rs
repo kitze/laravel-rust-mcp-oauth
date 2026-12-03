@@ -1,0 +1,316 @@
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use laravel::foundation::ApplicationBuilder;
+use laravel::prelude::*;
+use laravel::testing::prelude::*;
+use laravel_rust_mcp_oauth::{
+    ACCESS_TOKEN_PREFIX, AUTH_CODE_PREFIX, McpCaller, McpConfig, McpOAuthServiceProvider,
+    McpRegistry,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+fn configure() -> ApplicationBuilder {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("CACHE_STORE", "memory"),
+            ("APP_URL", "https://api.example.test"),
+            ("MCP_BASE_URL", "https://api.example.test"),
+            ("MCP_APP_NAME", "DemoApp"),
+            ("MCP_SERVER_VERSION", "2.4.0"),
+            ("MCP_READ_SCOPE", "demo:read"),
+            ("MCP_WRITE_SCOPE", "demo:write"),
+        ])
+        .with_providers(|providers| {
+            providers.add(McpOAuthServiceProvider);
+        })
+}
+
+fn create() -> Application {
+    configure().create()
+}
+
+fn register_test_tools(registry: &McpRegistry) {
+    registry.set_key_verifier(|key| async move {
+        match key.as_str() {
+            "rw_key_123" => Ok(Some(McpCaller {
+                user_id: "1".into(),
+                scopes: vec!["demo:read".into(), "demo:write".into()],
+                api_key_id: Some(1),
+                is_pro: true,
+                is_admin: false,
+            })),
+            "ro_key_123" => Ok(Some(McpCaller {
+                user_id: "2".into(),
+                scopes: vec!["demo:read".into()],
+                api_key_id: Some(2),
+                is_pro: false,
+                is_admin: false,
+            })),
+            "empty_scope_key" => Ok(Some(McpCaller {
+                user_id: "3".into(),
+                scopes: vec![],
+                api_key_id: Some(3),
+                is_pro: false,
+                is_admin: false,
+            })),
+            _ => Ok(None),
+        }
+    });
+
+    registry.register_tool(
+        "list_items",
+        "List items",
+        true,
+        json!({ "type": "object", "properties": {} }),
+        Some("GET /api/rest/items".into()),
+        |_caller, _args| async move { Ok(json!({ "items": ["a", "b"] })) },
+    );
+
+    // Deliberately named `get_*` with `is_query = false` to prove name heuristics never override auth.
+    registry.register_tool(
+        "get_or_create_secret",
+        "Mutating tool with get_ prefix",
+        false,
+        json!({ "type": "object", "properties": {} }),
+        None,
+        |_caller, _args| async move { Ok(json!({ "created": true })) },
+    );
+
+    registry.register_tool(
+        "failing_tool",
+        "Always returns an internal DB error",
+        true,
+        json!({ "type": "object", "properties": {} }),
+        None,
+        |_caller, _args| async move {
+            Err(laravel::Error::msg("SQLSTATE 42P01 secret_internal_table missing"))
+        },
+    );
+}
+
+#[laravel::test(app = create)]
+async fn redirect_allowlist_blocks_authority_and_path_traversal_bypasses(
+    app: Application,
+) -> laravel::Result<()> {
+    let cfg = app.config().section::<McpConfig>();
+
+    // Allowed callbacks
+    assert!(cfg.is_redirect_allowed("https://claude.ai/api/mcp/auth_callback"));
+    assert!(cfg.is_redirect_allowed("https://chatgpt.com/connector/oauth/abc123"));
+    assert!(cfg.is_redirect_allowed("http://127.0.0.1:41234/callback"));
+    assert!(cfg.is_redirect_allowed("http://localhost:8080/cb"));
+
+    // Blocked bypasses caught by Fable 5.2 + Astra 6.2
+    assert!(!cfg.is_redirect_allowed("http://localhost@evil.com/cb"));
+    assert!(!cfg.is_redirect_allowed("http://localhost.evil.com/cb"));
+    assert!(!cfg.is_redirect_allowed("http://127.0.0.1.evil.com/cb"));
+    assert!(!cfg.is_redirect_allowed("https://claude.ai/api/mcp/auth_callbackEVIL"));
+    assert!(!cfg.is_redirect_allowed("https://chatgpt.com/connector/oauth/../../evil"));
+    assert!(!cfg.is_redirect_allowed("https://claude.ai/api/mcp/auth_callback#frag"));
+    assert!(!cfg.is_redirect_allowed("https://evil.example/cb"));
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn enforces_token_type_separation_scope_non_amplification_and_pkce(
+    app: Application,
+) -> laravel::Result<()> {
+    let registry = app.resolve::<McpRegistry>().await;
+    register_test_tools(&registry);
+
+    // Spoofed X-Forwarded-Host must NOT poison /llms.txt or OAuth metadata.
+    let llms = app
+        .get("/llms.txt")
+        .header("x-forwarded-host", "evil.attacker.com")
+        .header("x-forwarded-proto", "http")
+        .await;
+    llms.assert_ok()
+        .assert_see("https://api.example.test/api/mcp");
+    assert!(!llms.text().contains("evil.attacker.com"));
+
+    // Empty-scope caller fails closed.
+    let empty_call = app
+        .post("/api/mcp")
+        .token("empty_scope_key")
+        .json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "list_items", "arguments": {} }
+        }))
+        .await;
+    empty_call.assert_ok();
+    assert_eq!(empty_call.json()["result"]["isError"], true);
+
+    // Notification (no `id`) returns 202 Accepted with empty body.
+    app.post("/api/mcp")
+        .token("ro_key_123")
+        .json(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .await
+        .assert_status(202);
+
+    // Internal tool errors are sanitized (never leak SQL table names).
+    let err_res = app
+        .post("/api/mcp")
+        .token("ro_key_123")
+        .json(json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": "failing_tool", "arguments": {} }
+        }))
+        .await;
+    err_res.assert_ok();
+    assert!(!err_res.text().contains("secret_internal_table"));
+
+    // Dynamic registration of a confidential client using client_secret_basic.
+    let reg = app
+        .post("/oauth/register")
+        .json(json!({
+            "redirect_uris": ["http://127.0.0.1:41234/cb"],
+            "token_endpoint_auth_method": "client_secret_basic"
+        }))
+        .await;
+    reg.assert_status(201);
+    let reg_json: Value = reg.json();
+    let client_id = reg_json["client_id"].as_str().unwrap().to_owned();
+    let client_secret = reg_json["client_secret"].as_str().unwrap().to_owned();
+    assert_eq!(reg_json["client_secret_expires_at"], 0);
+
+    // Valid RFC 7636 PKCE verifier (43+ chars).
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+
+    // C2: Read-only key requesting write scope or `*` must be rejected with 400 invalid_scope!
+    app.post("/oauth/authorize")
+        .form(json!({
+            "client_id": client_id,
+            "redirect_uri": "http://127.0.0.1:41234/cb",
+            "code_challenge": challenge,
+            "scope": "demo:write",
+            "api_key": "ro_key_123"
+        }))
+        .await
+        .assert_status(400)
+        .assert_see("invalid_scope");
+
+    app.post("/oauth/authorize")
+        .form(json!({
+            "client_id": client_id,
+            "redirect_uri": "http://127.0.0.1:41234/cb",
+            "code_challenge": challenge,
+            "scope": "*",
+            "api_key": "ro_key_123"
+        }))
+        .await
+        .assert_status(400)
+        .assert_see("invalid_scope");
+
+    // Valid authorization for read-only key returns 303 See Other with code.
+    let auth_res = app
+        .post("/oauth/authorize")
+        .form(json!({
+            "client_id": client_id,
+            "redirect_uri": "http://127.0.0.1:41234/cb",
+            "code_challenge": challenge,
+            "state": "st_1",
+            "scope": "demo:read",
+            "api_key": "ro_key_123"
+        }))
+        .await;
+    auth_res.assert_status(303);
+    let location = auth_res.header("location").expect("redirect location");
+    let code = url::Url::parse(location)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    assert!(code.starts_with(AUTH_CODE_PREFIX));
+
+    // C1: Re-prefixing an auth code as an access token MUST be rejected with 401!
+    let forged_at = format!(
+        "{ACCESS_TOKEN_PREFIX}{}",
+        code.strip_prefix(AUTH_CODE_PREFIX).unwrap()
+    );
+    app.post("/api/mcp")
+        .token(&forged_at)
+        .json(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .await
+        .assert_unauthorized();
+
+    // Wrong verifier fails with 400 and does NOT consume the valid code.
+    let basic_header = format!(
+        "Basic {}",
+        STANDARD.encode(format!("{client_id}:{client_secret}"))
+    );
+    app.post("/oauth/token")
+        .header("authorization", &basic_header)
+        .form(json!({
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": "http://127.0.0.1:41234/cb",
+            "code_verifier": "WRONG_VERIFIER_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        }))
+        .await
+        .assert_status(400);
+
+    // Valid Basic auth + valid PKCE verifier exchanges code for access token.
+    let tok_res = app
+        .post("/oauth/token")
+        .header("authorization", &basic_header)
+        .form(json!({
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": "http://127.0.0.1:41234/cb",
+            "code_verifier": verifier
+        }))
+        .await;
+    tok_res.assert_ok();
+    let access_token = tok_res.json()["access_token"].as_str().unwrap().to_owned();
+
+    // Replaying the same code fails with 400 invalid_grant.
+    app.post("/oauth/token")
+        .header("authorization", &basic_header)
+        .form(json!({
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": "http://127.0.0.1:41234/cb",
+            "code_verifier": verifier
+        }))
+        .await
+        .assert_status(400);
+
+    // Read-only access token CAN call read tool...
+    app.post("/api/mcp")
+        .token(&access_token)
+        .json(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "list_items", "arguments": {} }
+        }))
+        .await
+        .assert_ok()
+        .assert_see("items");
+
+    // ...and CANNOT call mutating `get_or_create_secret` (even though its name starts with `get_`).
+    let denied = app
+        .post("/api/mcp")
+        .token(&access_token)
+        .json(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "get_or_create_secret", "arguments": {} }
+        }))
+        .await;
+    denied.assert_ok();
+    assert_eq!(denied.json()["result"]["isError"], true);
+    denied.assert_see("insufficient_scope");
+
+    Ok(())
+}
