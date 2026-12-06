@@ -145,7 +145,7 @@ fn html_security_headers() -> [(&'static str, &'static str); 4] {
 
 /// Resolves the canonical public origin from trusted config (`MCP_BASE_URL` or `APP_URL`),
 /// never from untrusted `X-Forwarded-*` headers.
-pub fn canonical_origin(config: &McpConfig, request: &Request) -> String {
+pub fn canonical_origin(config: &McpConfig, _request: &Request) -> String {
     let configured = config.base_url.trim();
     if !configured.is_empty() {
         return configured.trim_end_matches('/').to_owned();
@@ -155,7 +155,10 @@ pub fn canonical_origin(config: &McpConfig, request: &Request) -> String {
     if !app_url.is_empty() {
         return app_url.trim_end_matches('/').to_owned();
     }
-    request.origin().trim_end_matches('/').to_owned()
+    tracing::error!(
+        "MCP_BASE_URL and APP_URL are both empty; refusing to derive OAuth issuer from request headers"
+    );
+    "http://localhost".to_owned()
 }
 
 /// Parses and narrows requested scopes strictly against allowed server scopes (`{read, write}`)
@@ -493,10 +496,9 @@ pub async fn authorize_submit(
     }
 
     let trimmed_key = form.api_key.trim();
-    let raw_key = if trimmed_key.len() >= 7 && trimmed_key[..7].eq_ignore_ascii_case("bearer ") {
-        trimmed_key[7..].trim()
-    } else {
-        trimmed_key
+    let raw_key = match trimmed_key.get(..7) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("bearer ") => trimmed_key[7..].trim(),
+        _ => trimmed_key,
     };
 
     if is_reserved_oauth_token(raw_key) {
@@ -525,10 +527,15 @@ pub async fn authorize_submit(
     let ttl = i64::try_from(config.effective_code_ttl_secs()).unwrap_or(300);
     let exp = now.checked_add(ttl).unwrap_or(now);
 
+    let jti = laravel::str::random(24);
+    registry
+        .issue_code(&jti, config.effective_code_ttl_secs())
+        .await?;
+
     let sealed = SealedCode {
         typ: SEALED_CODE_TYPE.into(),
         iss: origin,
-        jti: laravel::str::random(24),
+        jti,
         api_key: raw_key.to_owned(),
         client_id: form.client_id,
         redirect_uri: form.redirect_uri.clone(),
@@ -568,7 +575,10 @@ struct TokenRequest {
 
 fn parse_basic_auth(request: &Request) -> Option<(String, String)> {
     let header = request.header("authorization")?.trim();
-    if header.len() < 6 || !header[..6].eq_ignore_ascii_case("basic ") {
+    if !header
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("basic "))
+    {
         return None;
     }
     let decoded = STANDARD.decode(header[6..].trim()).ok()?;

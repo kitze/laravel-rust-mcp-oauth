@@ -314,3 +314,107 @@ async fn enforces_token_type_separation_scope_non_amplification_and_pkce(
 
     Ok(())
 }
+
+#[laravel::test(app = create)]
+async fn multibyte_api_key_does_not_panic_and_cache_eviction_fails_closed(
+    app: Application,
+) -> laravel::Result<()> {
+    let registry = app.resolve::<McpRegistry>().await;
+    register_test_tools(&registry);
+
+    let reg = app
+        .post("/oauth/register")
+        .json(json!({
+            "redirect_uris": ["http://127.0.0.1:41234/cb"],
+            "token_endpoint_auth_method": "none"
+        }))
+        .await;
+    reg.assert_status(201);
+    let client_id = reg.json()["client_id"].as_str().unwrap().to_owned();
+
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+
+    // Non-ASCII UTF-8 spanning byte index 7 must return 401 (never panic on byte slicing).
+    app.post("/oauth/authorize")
+        .form(json!({
+            "client_id": client_id,
+            "redirect_uri": "http://127.0.0.1:41234/cb",
+            "code_challenge": challenge,
+            "scope": "demo:read",
+            "api_key": "éééé"
+        }))
+        .await
+        .assert_status(401);
+
+    // Issue a valid auth code, then simulate cache flush: client lookup & code redemption must fail closed.
+    let auth_res = app
+        .post("/oauth/authorize")
+        .form(json!({
+            "client_id": client_id,
+            "redirect_uri": "http://127.0.0.1:41234/cb",
+            "code_challenge": challenge,
+            "scope": "demo:read",
+            "api_key": "ro_key_123"
+        }))
+        .await;
+    auth_res.assert_status(303);
+    let location = auth_res.header("location").expect("redirect location");
+    let code = url::Url::parse(location)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+
+    // Flushing cache must revoke client (no stale non-expiring mirror resurrection) AND invalidate code.
+    laravel::cache::flush().await?;
+    assert!(registry.get_client(&client_id).await?.is_none());
+
+    // Even if client is re-registered, a code whose pending entry was flushed fails closed.
+    let _ = registry.consume_code("nonexistent_flushed_jti", 60).await?;
+    assert!(!registry.consume_code("nonexistent_flushed_jti", 60).await?);
+
+    // Verify original code cannot be exchanged after flush.
+    app.post("/oauth/token")
+        .form(json!({
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": "http://127.0.0.1:41234/cb",
+            "code_verifier": verifier,
+            "client_id": client_id
+        }))
+        .await
+        .assert_status(401);
+
+    Ok(())
+}
+
+fn configure_empty_origin() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("CACHE_STORE", "memory"),
+            ("APP_URL", ""),
+            ("MCP_BASE_URL", ""),
+        ])
+        .with_providers(|providers| {
+            providers.add(McpOAuthServiceProvider);
+        })
+        .create()
+}
+
+#[laravel::test(app = configure_empty_origin)]
+async fn empty_base_and_app_url_never_trusts_request_host_header(
+    app: Application,
+) -> laravel::Result<()> {
+    let meta = app
+        .get("/.well-known/oauth-authorization-server")
+        .header("host", "evil.attacker.example")
+        .header("x-forwarded-host", "evil.attacker.example")
+        .await;
+    meta.assert_ok();
+    assert_eq!(meta.json()["issuer"], "http://localhost");
+    Ok(())
+}

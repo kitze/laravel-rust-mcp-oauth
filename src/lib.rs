@@ -10,6 +10,7 @@ pub mod registry;
 use laravel::config::{Config, Env};
 use laravel::container::Registrar;
 use laravel::foundation::ServiceProvider;
+use laravel::http::middleware::Throttle;
 
 pub use crate::config::McpConfig;
 pub use crate::oauth::{
@@ -52,11 +53,17 @@ impl ServiceProvider for McpOAuthServiceProvider {
             );
             route.get(&protected_subpath, oauth::protected_resource_metadata);
 
-            route.post("/oauth/register", oauth::register_client);
+            route
+                .post("/oauth/register", oauth::register_client)
+                .middleware(Throttle::per_minute(20));
             route.options("/oauth/register", oauth::preflight);
             route.get("/oauth/authorize", oauth::authorize_form);
-            route.post("/oauth/authorize", oauth::authorize_submit);
-            route.post("/oauth/token", oauth::token);
+            route
+                .post("/oauth/authorize", oauth::authorize_submit)
+                .middleware(Throttle::per_minute(30));
+            route
+                .post("/oauth/token", oauth::token)
+                .middleware(Throttle::per_minute(60));
             route.options("/oauth/token", oauth::preflight);
         });
     }

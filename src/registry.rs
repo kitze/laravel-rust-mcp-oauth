@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -10,8 +9,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::McpConfig;
-
-const MAX_IN_MEMORY_CLIENTS: usize = 2048;
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -108,7 +105,6 @@ impl fmt::Debug for RegisteredClient {
 pub struct McpRegistry {
     tools: Arc<RwLock<Vec<Arc<McpTool>>>>,
     verifier: Arc<RwLock<Option<KeyVerifier>>>,
-    oauth_clients: Arc<RwLock<HashMap<String, RegisteredClient>>>,
 }
 
 impl McpRegistry {
@@ -183,39 +179,36 @@ impl McpRegistry {
             .cloned()
     }
 
-    /// Persists an OAuth client in Laravel's shared cache store (survives restarts & scales
-    /// across replicas when Redis/DB cache is used) plus a bounded in-memory mirror.
+    /// Persists an OAuth client in Laravel's shared cache store with its configured TTL.
     pub async fn register_client(&self, client: RegisteredClient, ttl_secs: u64) -> laravel::Result<()> {
         let cache_key = format!("mcp:oauth:client:{}", client.client_id);
-        cache::put(&cache_key, &client, Duration::from_secs(ttl_secs)).await?;
-
-        let mut map = self.oauth_clients.write().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= MAX_IN_MEMORY_CLIENTS {
-            map.clear();
-        }
-        map.insert(client.client_id.clone(), client);
-        Ok(())
+        cache::put(&cache_key, &client, Duration::from_secs(ttl_secs.max(1))).await
     }
 
     pub async fn get_client(&self, client_id: &str) -> laravel::Result<Option<RegisteredClient>> {
         let cache_key = format!("mcp:oauth:client:{client_id}");
-        if let Some(cached) = cache::get::<RegisteredClient>(&cache_key).await? {
-            return Ok(Some(cached));
-        }
-        Ok(self
-            .oauth_clients
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(client_id)
-            .cloned())
+        cache::get::<RegisteredClient>(&cache_key).await
     }
 
-    /// Atomically marks an authorization code JTI as consumed across all instances via
-    /// Laravel's cache store, retained for the exact remaining code TTL.
+    /// Records a newly minted authorization code JTI in the shared cache store so redemption
+    /// fails closed if the cache is flushed or evicted.
+    pub async fn issue_code(&self, jti: &str, ttl_secs: u64) -> laravel::Result<()> {
+        let ttl = ttl_secs.max(1);
+        let pending_key = format!("mcp:oauth:pending:{jti}");
+        cache::put(&pending_key, true, Duration::from_secs(ttl)).await
+    }
+
+    /// Atomically consumes an issued authorization code JTI across all instances via
+    /// Laravel's cache store. Fails closed if the pending record is missing, already consumed,
+    /// or evicted from cache.
     pub async fn consume_code(&self, jti: &str, remaining_ttl_secs: u64) -> laravel::Result<bool> {
+        let pending_key = format!("mcp:oauth:pending:{jti}");
+        if !cache::forget(&pending_key).await? {
+            return Ok(false);
+        }
         let ttl = remaining_ttl_secs.max(1);
-        let cache_key = format!("mcp:oauth:used:{jti}");
-        cache::add(&cache_key, true, Duration::from_secs(ttl)).await
+        let used_key = format!("mcp:oauth:used:{jti}");
+        cache::add(&used_key, true, Duration::from_secs(ttl)).await
     }
 
     pub fn tools_list_json(&self, config: &McpConfig) -> Vec<Value> {
