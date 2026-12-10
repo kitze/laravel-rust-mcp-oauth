@@ -14,7 +14,7 @@ pub struct McpConfig {
     pub app_description: String,
 
     /// Canonical public origin (e.g. `https://api.example.com`). Never derived from untrusted proxy headers.
-    #[env("MCP_BASE_URL", default = "")]
+    #[env("MCP_BASE_URL", "APP_URL", default = "")]
     pub base_url: String,
 
     #[env("MCP_PATH", default = "/api/mcp")]

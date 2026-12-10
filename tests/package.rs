@@ -406,15 +406,75 @@ fn configure_empty_origin() -> Application {
 }
 
 #[laravel::test(app = configure_empty_origin)]
-async fn empty_base_and_app_url_never_trusts_request_host_header(
+async fn empty_base_and_app_url_fails_closed_with_503_instead_of_localhost(
     app: Application,
 ) -> laravel::Result<()> {
     let meta = app
         .get("/.well-known/oauth-authorization-server")
+        .header("accept", "application/json")
         .header("host", "evil.attacker.example")
         .header("x-forwarded-host", "evil.attacker.example")
         .await;
+    meta.assert_status(503);
+    assert!(!meta.text().contains("http://localhost"));
+    assert!(!meta.text().contains("evil.attacker.example"));
+
+    app.get("/.well-known/oauth-protected-resource")
+        .await
+        .assert_status(503);
+
+    app.get("/llms.txt").await.assert_status(503);
+
+    app.post("/oauth/authorize")
+        .form(json!({
+            "client_id": "mcp_client_1",
+            "redirect_uri": "http://127.0.0.1:41234/cb",
+            "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            "scope": "demo:read",
+            "api_key": "ro_key_123"
+        }))
+        .await
+        .assert_status(503);
+
+    app.post("/oauth/token")
+        .form(json!({
+            "grant_type": "authorization_code",
+            "code": "mcp_code_fake",
+            "redirect_uri": "http://127.0.0.1:41234/cb",
+            "code_verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+            "client_id": "mcp_client_1"
+        }))
+        .await
+        .assert_status(503);
+
+    app.post("/api/mcp")
+        .json(json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+        .await
+        .assert_status(503);
+
+    Ok(())
+}
+
+fn configure_app_url_only() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("CACHE_STORE", "memory"),
+            ("APP_URL", "https://only-app.example.test/"),
+            ("MCP_BASE_URL", ""),
+        ])
+        .with_providers(|providers| {
+            providers.add(McpOAuthServiceProvider);
+        })
+        .create()
+}
+
+#[laravel::test(app = configure_app_url_only)]
+async fn app_url_fallback_still_works_when_explicitly_configured(
+    app: Application,
+) -> laravel::Result<()> {
+    let meta = app.get("/.well-known/oauth-authorization-server").await;
     meta.assert_ok();
-    assert_eq!(meta.json()["issuer"], "http://localhost");
+    assert_eq!(meta.json()["issuer"], "https://only-app.example.test");
     Ok(())
 }

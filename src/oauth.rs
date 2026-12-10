@@ -143,22 +143,50 @@ fn html_security_headers() -> [(&'static str, &'static str); 4] {
     ]
 }
 
+fn normalize_configured_origin(raw: &str) -> laravel::Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
+        tracing::error!("Configured MCP_BASE_URL / APP_URL is not a valid URL");
+        laravel::abort_with(
+            503,
+            "MCP_BASE_URL or APP_URL is invalid; OAuth endpoints are unavailable.",
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        tracing::error!("Configured MCP_BASE_URL / APP_URL must use http:// or https://");
+        return Err(laravel::abort_with(
+            503,
+            "MCP_BASE_URL or APP_URL is invalid; OAuth endpoints are unavailable.",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Resolves the canonical public origin from trusted config (`MCP_BASE_URL` or `APP_URL`),
 /// never from untrusted `X-Forwarded-*` headers.
-pub fn canonical_origin(config: &McpConfig, _request: &Request) -> String {
+///
+/// Fails closed with HTTP `503 Service Unavailable` when unconfigured so the server never
+/// silently mints tokens or advertises metadata with `iss = "http://localhost"`.
+pub fn canonical_origin(config: &McpConfig, _request: &Request) -> laravel::Result<String> {
     let configured = config.base_url.trim();
     if !configured.is_empty() {
-        return configured.trim_end_matches('/').to_owned();
+        return normalize_configured_origin(configured);
     }
     let app_cfg = laravel::config();
     let app_url = app_cfg.app.url.trim();
-    if !app_url.is_empty() {
-        return app_url.trim_end_matches('/').to_owned();
+    // Laravel's `app.url` defaults to `"http://localhost"` when `APP_URL` is unset/empty;
+    // ignore that framework fallback so unconfigured deployments fail closed instead of
+    // silently minting tokens with `iss = "http://localhost"`.
+    if !app_url.is_empty() && !app_url.eq_ignore_ascii_case("http://localhost") {
+        return normalize_configured_origin(app_url);
     }
     tracing::error!(
-        "MCP_BASE_URL and APP_URL are both empty; refusing to derive OAuth issuer from request headers"
+        "MCP_BASE_URL and APP_URL are both unconfigured; refusing to serve MCP OAuth endpoints without an explicit origin"
     );
-    "http://localhost".to_owned()
+    Err(laravel::abort_with(
+        503,
+        "MCP_BASE_URL or APP_URL must be configured before serving MCP OAuth endpoints.",
+    ))
 }
 
 /// Parses and narrows requested scopes strictly against allowed server scopes (`{read, write}`)
@@ -205,8 +233,8 @@ pub async fn preflight() -> Response {
 pub async fn authorization_server_metadata(
     config: Section<McpConfig>,
     request: Request,
-) -> Response {
-    let origin = canonical_origin(&config, &request);
+) -> laravel::Result<Response> {
+    let origin = canonical_origin(&config, &request)?;
     let mut meta = json!({
         "issuer": origin,
         "authorization_endpoint": format!("{origin}/oauth/authorize"),
@@ -220,22 +248,22 @@ pub async fn authorization_server_metadata(
     if config.allow_dynamic_registration {
         meta["registration_endpoint"] = json!(format!("{origin}/oauth/register"));
     }
-    Json(meta).with_headers(cors_headers())
+    Ok(Json(meta).with_headers(cors_headers()))
 }
 
 pub async fn protected_resource_metadata(
     config: Section<McpConfig>,
     request: Request,
-) -> Response {
-    let origin = canonical_origin(&config, &request);
+) -> laravel::Result<Response> {
+    let origin = canonical_origin(&config, &request)?;
     let mcp_path = config.normalized_mcp_path();
-    Json(json!({
+    Ok(Json(json!({
         "resource": format!("{origin}{mcp_path}"),
         "authorization_servers": [origin],
         "scopes_supported": [config.read_scope, config.write_scope],
         "bearer_methods_supported": ["header"],
     }))
-    .with_headers(cors_headers())
+    .with_headers(cors_headers()))
 }
 
 pub async fn register_client(
@@ -473,7 +501,7 @@ pub async fn authorize_submit(
     registry: Inject<McpRegistry>,
     request: Request,
 ) -> laravel::Result<Response> {
-    let origin = canonical_origin(&config, &request);
+    let origin = canonical_origin(&config, &request)?;
     let form: AuthorizeSubmit = match request.parse() {
         Ok(parsed) => parsed,
         Err(_) => {
@@ -596,7 +624,7 @@ pub async fn token(
     registry: Inject<McpRegistry>,
     request: Request,
 ) -> laravel::Result<Response> {
-    let origin = canonical_origin(&config, &request);
+    let origin = canonical_origin(&config, &request)?;
     let basic_creds = parse_basic_auth(&request);
 
     let payload: TokenRequest = match request.parse() {

@@ -101,13 +101,13 @@ pub async fn llms_txt(
     config: Section<McpConfig>,
     registry: Inject<McpRegistry>,
     request: Request,
-) -> Response {
-    let origin = canonical_origin(&config, &request);
+) -> laravel::Result<Response> {
+    let origin = canonical_origin(&config, &request)?;
     let body = registry.render_llms_txt(&config, &origin);
-    body.with_headers([
+    Ok(body.with_headers([
         ("content-type", "text/plain; charset=utf-8"),
         ("cache-control", "public, max-age=300"),
-    ])
+    ]))
 }
 
 pub async fn handle_post(
@@ -115,7 +115,7 @@ pub async fn handle_post(
     registry: Inject<McpRegistry>,
     request: Request,
 ) -> laravel::Result<Response> {
-    let origin = canonical_origin(&config, &request);
+    let origin = canonical_origin(&config, &request)?;
     let mcp_path = config.normalized_mcp_path();
 
     let caller = resolve_caller(&config, &registry, &request, &origin).await?;
