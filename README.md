@@ -201,7 +201,7 @@ Stateless Streamable HTTP MCP server, /llms\.txt, and hardened OAuth 2\.1 PKCE a
 
 # laravel-rust-mcp-oauth
 
-Stateless Streamable HTTP MCP server (`POST /api/mcp`), auto-generated `/llms.txt`, and OAuth 2.1 PKCE authorization server (`/.well-known/*`, `/oauth/register`, `/oauth/authorize`, `/oauth/token`) for **Laravel for Rust** (`laravel-rust >= 0.2.0`).
+Stateless Streamable HTTP MCP server (`POST /api/mcp`), auto-generated `/llms.txt`, and OAuth 2.1 PKCE authorization server (`/.well-known/*`, `/oauth/register`, `/oauth/authorize`, `/oauth/token`) for **Laravel for Rust** (`laravel-rust >= 0.3.0`).
 
 ## Features
 
