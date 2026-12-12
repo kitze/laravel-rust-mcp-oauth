@@ -18,7 +18,7 @@ fn mcp_headers() -> [(&'static str, &'static str); 5] {
         ),
         (
             "access-control-expose-headers",
-            "mcp-session-id, mcp-protocol-version",
+            "mcp-session-id, mcp-protocol-version, www-authenticate",
         ),
         ("cache-control", "no-store"),
     ]
@@ -202,7 +202,9 @@ pub async fn handle_post(
 
     // JSON-RPC notifications (no `id`) receive 202 Accepted with an empty body per MCP Streamable HTTP.
     if rpc.id.is_none() {
-        return Ok("".with_status(StatusCode::ACCEPTED).with_headers(mcp_headers()));
+        return Ok(""
+            .with_status(StatusCode::ACCEPTED)
+            .with_headers(mcp_headers()));
     }
     let id = rpc.id.unwrap_or(Value::Null);
 
@@ -310,5 +312,31 @@ pub async fn handle_post(
             "error": { "code": -32601, "message": format!("Method not found: {other}") }
         }))
         .with_headers(mcp_headers())),
+    }
+}
+
+#[cfg(test)]
+mod header_regression_tests {
+    use super::mcp_headers;
+
+    #[test]
+    fn mcp_cors_exposes_www_authenticate_and_existing_mcp_headers() {
+        let headers = mcp_headers();
+
+        let exposed = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("access-control-expose-headers"))
+            .map(|(_, value)| *value)
+            .expect("MCP responses must include access-control-expose-headers");
+
+        for expected in ["mcp-session-id", "mcp-protocol-version", "www-authenticate"] {
+            assert!(
+                exposed
+                    .split(',')
+                    .map(str::trim)
+                    .any(|header| header.eq_ignore_ascii_case(expected)),
+                "access-control-expose-headers must expose {expected}; got {exposed:?}"
+            );
+        }
     }
 }
