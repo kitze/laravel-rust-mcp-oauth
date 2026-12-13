@@ -43,17 +43,11 @@ pub struct ToolAnnotations {
 }
 
 impl ToolAnnotations {
-    pub fn classify(name: &str, is_query: bool) -> Self {
-        let lower = name.to_ascii_lowercase();
-        let destructive_hint = !is_query
-            && ["delete", "remove", "clear", "revoke", "drop"]
-                .iter()
-                .any(|verb| lower.starts_with(verb) || lower.contains(&format!("_{verb}")));
-
+    pub fn classify(_name: &str, is_query: bool) -> Self {
         Self {
             read_only_hint: is_query,
-            destructive_hint,
-            open_world_hint: false,
+            destructive_hint: !is_query,
+            open_world_hint: true,
         }
     }
 }
@@ -98,6 +92,16 @@ impl fmt::Debug for RegisteredClient {
                 &self.token_endpoint_auth_method,
             )
             .finish()
+    }
+}
+
+fn endpoint_url(origin: &str, path: &str) -> String {
+    let origin = origin.trim_end_matches('/');
+    let trimmed = path.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        origin.to_owned()
+    } else {
+        format!("{origin}/{trimmed}")
     }
 }
 
@@ -158,8 +162,33 @@ impl McpRegistry {
     {
         let name = name.into();
         let annotations = ToolAnnotations::classify(&name, is_query);
-        let tool = Arc::new(McpTool {
+        self.register_tool_with_annotations(
             name,
+            description,
+            is_query,
+            input_schema,
+            annotations,
+            rest_hint,
+            handler,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_tool_with_annotations<F, Fut>(
+        &self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        is_query: bool,
+        input_schema: Value,
+        annotations: ToolAnnotations,
+        rest_hint: Option<String>,
+        handler: F,
+    ) where
+        F: Fn(McpCaller, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = laravel::Result<Value>> + Send + 'static,
+    {
+        let tool = Arc::new(McpTool {
+            name: name.into(),
             description: description.into(),
             is_query,
             input_schema,
@@ -264,17 +293,20 @@ impl McpRegistry {
         let write_tools: Vec<_> = tools.iter().filter(|t| !t.is_query).collect();
 
         let mcp_path = config.normalized_mcp_path();
+        let rest_url = endpoint_url(origin, &config.rest_base_path);
         let openapi_line = if config.openapi_path.trim().is_empty() {
             String::new()
         } else {
-            format!("- OpenAPI: `{origin}{}`\n", config.openapi_path.trim())
+            format!(
+                "- OpenAPI: `{}`\n",
+                endpoint_url(origin, &config.openapi_path)
+            )
         };
 
         let mut out = format!(
-            "# {}\n\n> {}\n\n## Endpoints\n\n- Base URL: `{origin}`\n- REST API: `{origin}{}`\n{openapi_line}- MCP (Streamable HTTP): `{origin}{mcp_path}`\n- OAuth 2.1 Discovery: `{origin}/.well-known/oauth-authorization-server`\n\n## Authentication\n\nSend an API key via `Authorization: Bearer <key>` or `x-api-key: <key>`, or connect via OAuth 2.1 PKCE (scopes `{}` and `{}`).\n",
+            "# {}\n\n> {}\n\n## Endpoints\n\n- Base URL: `{origin}`\n- REST API: `{rest_url}`\n{openapi_line}- MCP (Streamable HTTP): `{origin}{mcp_path}`\n- OAuth 2.1 Discovery: `{origin}/.well-known/oauth-authorization-server`\n\n## Authentication\n\nSend an API key via `Authorization: Bearer <key>` or `x-api-key: <key>`, or connect via OAuth 2.1 PKCE (scopes `{}` and `{}`).\n",
             config.app_name,
             config.app_description,
-            config.rest_base_path,
             config.read_scope,
             config.write_scope,
         );

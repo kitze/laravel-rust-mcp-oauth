@@ -27,11 +27,199 @@ fn mcp_headers() -> [(&'static str, &'static str); 5] {
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
     jsonrpc: Option<String>,
-    #[serde(default)]
-    id: Option<Value>,
     method: Option<String>,
     #[serde(default)]
     params: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InitializeParams {
+    protocol_version: String,
+    #[allow(dead_code)]
+    capabilities: serde_json::Map<String, Value>,
+    #[allow(dead_code)]
+    client_info: ClientInfo,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClientInfo {
+    #[allow(dead_code)]
+    name: String,
+    #[allow(dead_code)]
+    version: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CallToolParams {
+    name: String,
+    #[serde(default)]
+    arguments: serde_json::Map<String, Value>,
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message.into() }
+    })
+}
+
+enum SingleOutcome {
+    Notification,
+    Ok(Value),
+    BadRequest(Value),
+}
+
+async fn process_single_message(
+    raw_json: Value,
+    config: &McpConfig,
+    registry: &McpRegistry,
+    caller: &McpCaller,
+    origin: &str,
+    mcp_path: &str,
+) -> SingleOutcome {
+    let Some(obj) = raw_json.as_object() else {
+        return SingleOutcome::BadRequest(jsonrpc_error(Value::Null, -32600, "Invalid Request"));
+    };
+
+    // Per MCP spec, request IDs must be strings or integers (never null, bool, float, array, or object).
+    // Only an omitted `id` field denotes a JSON-RPC notification.
+    let parsed_id = match obj.get("id") {
+        None => None,
+        Some(id) if id.is_string() || id.is_i64() || id.is_u64() => Some(id.clone()),
+        Some(_) => {
+            return SingleOutcome::BadRequest(jsonrpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request",
+            ));
+        }
+    };
+
+    let rpc: JsonRpcRequest = match serde_json::from_value(raw_json) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return SingleOutcome::BadRequest(jsonrpc_error(
+                parsed_id.unwrap_or(Value::Null),
+                -32600,
+                "Invalid Request",
+            ));
+        }
+    };
+
+    let method = match (rpc.jsonrpc.as_deref(), rpc.method.as_deref()) {
+        (Some("2.0"), Some(m)) if !m.is_empty() => m,
+        _ => {
+            return SingleOutcome::BadRequest(jsonrpc_error(
+                parsed_id.unwrap_or(Value::Null),
+                -32600,
+                "Invalid Request",
+            ));
+        }
+    };
+
+    let Some(id) = parsed_id else {
+        return SingleOutcome::Notification;
+    };
+
+    let response = match method {
+        "initialize" => {
+            let parsed_init: Result<InitializeParams, _> = serde_json::from_value(rpc.params);
+            match parsed_init {
+                Ok(init) if !init.protocol_version.trim().is_empty() => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": { "tools": { "listChanged": false } },
+                        "serverInfo": {
+                            "name": config.app_name,
+                            "version": config.server_version
+                        }
+                    }
+                }),
+                _ => jsonrpc_error(id, -32602, "Invalid params"),
+            }
+        }
+        "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": registry.tools_list_json(config)
+            }
+        }),
+        "tools/call" => {
+            let params = match serde_json::from_value::<CallToolParams>(rpc.params) {
+                Ok(p) if !p.name.trim().is_empty() => p,
+                _ => {
+                    return SingleOutcome::Ok(jsonrpc_error(id, -32602, "Invalid params"));
+                }
+            };
+
+            let Some(tool) = registry.find_tool(&params.name) else {
+                return SingleOutcome::Ok(jsonrpc_error(
+                    id,
+                    -32602,
+                    format!("Unknown tool: {}", params.name),
+                ));
+            };
+
+            // Authorization policy comes strictly from explicit `tool.is_query`, never naming heuristics.
+            let required_scope = if tool.is_query {
+                &config.read_scope
+            } else {
+                &config.write_scope
+            };
+
+            if !caller.has_scope(required_scope) {
+                let challenge = format!(
+                    "Bearer error=\"insufficient_scope\", scope=\"{required_scope}\", resource_metadata=\"{origin}/.well-known/oauth-protected-resource{mcp_path}\""
+                );
+                return SingleOutcome::Ok(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": format!("Insufficient scope: requires {required_scope}") }],
+                        "_meta": { "mcp/www_authenticate": [challenge] }
+                    }
+                }));
+            }
+
+            match (tool.handler)(caller.clone(), Value::Object(params.arguments)).await {
+                Ok(result) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{
+                            "type": "text",
+                            "text": serde_json::to_string(&result).unwrap_or_else(|_| result.to_string())
+                        }]
+                    }
+                }),
+                Err(error) => {
+                    tracing::error!(tool = %tool.name, error = %error, "MCP tool handler failed");
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": "Tool execution failed." }]
+                        }
+                    })
+                }
+            }
+        }
+        other => jsonrpc_error(id, -32601, format!("Method not found: {other}")),
+    };
+
+    SingleOutcome::Ok(response)
 }
 
 async fn resolve_caller(
@@ -158,160 +346,50 @@ pub async fn handle_post(
         }
     };
 
-    if !raw_json.is_object() {
-        return Ok((
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": { "code": -32600, "message": "Invalid Request" }
-            })),
-        )
-            .with_headers(mcp_headers()));
-    }
-
-    let rpc: JsonRpcRequest = match serde_json::from_value(raw_json) {
-        Ok(parsed) => parsed,
-        Err(_) => {
-            return Ok((
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": null,
-                    "error": { "code": -32600, "message": "Invalid Request" }
-                })),
-            )
-                .with_headers(mcp_headers()));
-        }
-    };
-
-    let method = match (rpc.jsonrpc.as_deref(), rpc.method.as_deref()) {
-        (Some("2.0"), Some(m)) if !m.is_empty() => m,
-        _ => {
-            return Ok((
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": rpc.id.unwrap_or(Value::Null),
-                    "error": { "code": -32600, "message": "Invalid Request" }
-                })),
-            )
-                .with_headers(mcp_headers()));
-        }
-    };
-
-    // JSON-RPC notifications (no `id`) receive 202 Accepted with an empty body per MCP Streamable HTTP.
-    if rpc.id.is_none() {
-        return Ok(""
-            .with_status(StatusCode::ACCEPTED)
-            .with_headers(mcp_headers()));
-    }
-    let id = rpc.id.unwrap_or(Value::Null);
-
-    match method {
-        "initialize" => Ok(Json(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": {
-                    "name": config.app_name,
-                    "version": config.server_version
+    match raw_json {
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    Json(jsonrpc_error(Value::Null, -32600, "Invalid Request")),
+                )
+                    .with_headers(mcp_headers()));
+            }
+            let mut responses = Vec::new();
+            for item in items {
+                match process_single_message(item, &config, &registry, &caller, &origin, &mcp_path)
+                    .await
+                {
+                    SingleOutcome::Notification => {}
+                    SingleOutcome::Ok(val) | SingleOutcome::BadRequest(val) => responses.push(val),
                 }
             }
-        }))
-        .with_headers(mcp_headers())),
-        "ping" => Ok(Json(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {}
-        }))
-        .with_headers(mcp_headers())),
-        "tools/list" => Ok(Json(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "tools": registry.tools_list_json(&config)
-            }
-        }))
-        .with_headers(mcp_headers())),
-        "tools/call" => {
-            let name = rpc
-                .params
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let arguments = rpc
-                .params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-
-            let Some(tool) = registry.find_tool(name) else {
-                return Ok(Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32602, "message": format!("Unknown tool: {name}") }
-                }))
-                .with_headers(mcp_headers()));
-            };
-
-            // Authorization policy comes strictly from explicit `tool.is_query`, never naming heuristics.
-            let required_scope = if tool.is_query {
-                &config.read_scope
-            } else {
-                &config.write_scope
-            };
-
-            if !caller.has_scope(required_scope) {
-                let challenge = format!(
-                    "Bearer error=\"insufficient_scope\", scope=\"{required_scope}\", resource_metadata=\"{origin}/.well-known/oauth-protected-resource{mcp_path}\""
-                );
-                return Ok(Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "isError": true,
-                        "content": [{ "type": "text", "text": format!("Insufficient scope: requires {required_scope}") }],
-                        "_meta": { "mcp/www_authenticate": [challenge] }
-                    }
-                }))
-                .with_headers(mcp_headers()));
-            }
-
-            match (tool.handler)(caller, arguments).await {
-                Ok(result) => Ok(Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{
-                            "type": "text",
-                            "text": serde_json::to_string(&result).unwrap_or_else(|_| result.to_string())
-                        }]
-                    }
-                }))
-                .with_headers(mcp_headers())),
-                Err(error) => {
-                    tracing::error!(tool = %tool.name, error = %error, "MCP tool handler failed");
-                    Ok(Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "isError": true,
-                            "content": [{ "type": "text", "text": "Tool execution failed." }]
-                        }
-                    }))
+            if responses.is_empty() {
+                Ok(""
+                    .with_status(StatusCode::ACCEPTED)
                     .with_headers(mcp_headers()))
+            } else {
+                Ok(Json(Value::Array(responses)).with_headers(mcp_headers()))
+            }
+        }
+        Value::Object(_) => {
+            match process_single_message(raw_json, &config, &registry, &caller, &origin, &mcp_path)
+                .await
+            {
+                SingleOutcome::Notification => Ok(""
+                    .with_status(StatusCode::ACCEPTED)
+                    .with_headers(mcp_headers())),
+                SingleOutcome::Ok(val) => Ok(Json(val).with_headers(mcp_headers())),
+                SingleOutcome::BadRequest(val) => {
+                    Ok((StatusCode::BAD_REQUEST, Json(val)).with_headers(mcp_headers()))
                 }
             }
         }
-        other => Ok(Json(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": format!("Method not found: {other}") }
-        }))
-        .with_headers(mcp_headers())),
+        _ => Ok((
+            StatusCode::BAD_REQUEST,
+            Json(jsonrpc_error(Value::Null, -32600, "Invalid Request")),
+        )
+            .with_headers(mcp_headers())),
     }
 }
 

@@ -593,9 +593,12 @@ pub async fn authorize_submit(
 #[laravel::input]
 struct TokenRequest {
     grant_type: String,
-    code: String,
-    redirect_uri: String,
-    code_verifier: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+    #[serde(default)]
+    code_verifier: Option<String>,
     #[serde(default)]
     client_id: Option<String>,
     #[serde(default)]
@@ -640,11 +643,19 @@ pub async fn token(
         ));
     }
 
-    if !is_valid_pkce_verifier(&payload.code_verifier) {
+    let (Some(code), Some(redirect_uri), Some(code_verifier)) = (
+        payload.code.as_deref(),
+        payload.redirect_uri.as_deref(),
+        payload.code_verifier.as_deref(),
+    ) else {
+        return Ok(oauth_error(StatusCode::BAD_REQUEST, "invalid_request"));
+    };
+
+    if !is_valid_pkce_verifier(code_verifier) {
         return Ok(oauth_error(StatusCode::BAD_REQUEST, "invalid_grant"));
     }
 
-    let Some(encrypted_code) = payload.code.strip_prefix(AUTH_CODE_PREFIX) else {
+    let Some(encrypted_code) = code.strip_prefix(AUTH_CODE_PREFIX) else {
         return Ok(oauth_error(StatusCode::BAD_REQUEST, "invalid_grant"));
     };
 
@@ -723,12 +734,11 @@ pub async fn token(
         _ => return Ok(oauth_error(StatusCode::UNAUTHORIZED, "invalid_client")),
     }
 
-    if payload.redirect_uri != sealed_code.redirect_uri {
+    if redirect_uri != sealed_code.redirect_uri {
         return Ok(oauth_error(StatusCode::BAD_REQUEST, "invalid_grant"));
     }
 
-    let computed_challenge =
-        URL_SAFE_NO_PAD.encode(Sha256::digest(payload.code_verifier.as_bytes()));
+    let computed_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
     let pkce_ok = computed_challenge.len() == sealed_code.code_challenge.len()
         && bool::from(
             computed_challenge

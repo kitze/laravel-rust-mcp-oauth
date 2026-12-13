@@ -147,11 +147,13 @@ async fn enforces_token_type_separation_scope_non_amplification_and_pkce(
     assert_eq!(empty_call.json()["result"]["isError"], true);
 
     // Notification (no `id`) returns 202 Accepted with empty body.
-    app.post("/api/mcp")
+    let notif = app
+        .post("/api/mcp")
         .token("ro_key_123")
         .json(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
-        .await
-        .assert_status(202);
+        .await;
+    notif.assert_status(202);
+    assert!(notif.text().is_empty());
 
     // Internal tool errors are sanitized (never leak SQL table names).
     let err_res = app
@@ -608,4 +610,338 @@ async fn oauth_code_exchange_returns_bounded_expires_in_and_rejects_replay(
     assert!(replay_body.get("access_token").is_none());
 
     Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn mcp_batch_requests_and_notifications(app: Application) -> laravel::Result<()> {
+    let registry = app.resolve::<McpRegistry>().await;
+    register_test_tools(&registry);
+
+    // Empty batch is invalid JSON-RPC.
+    let empty_batch = app.post("/api/mcp").token("ro_key_123").json(json!([])).await;
+    empty_batch.assert_status(400);
+    assert_eq!(empty_batch.json()["error"]["code"], -32600);
+
+    // Batch of two ping requests.
+    let two_pings = app
+        .post("/api/mcp")
+        .token("ro_key_123")
+        .json(json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "ping" },
+            { "jsonrpc": "2.0", "id": "two", "method": "ping" }
+        ]))
+        .await;
+    two_pings.assert_ok();
+    let arr = two_pings.json();
+    let items = arr.as_array().expect("batch response array");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["id"], 1);
+    assert_eq!(items[1]["id"], "two");
+
+    // Mixed request + notification batch returns only the request response.
+    let mixed = app
+        .post("/api/mcp")
+        .token("ro_key_123")
+        .json(json!([
+            { "jsonrpc": "2.0", "method": "notifications/initialized" },
+            { "jsonrpc": "2.0", "id": 42, "method": "ping" }
+        ]))
+        .await;
+    mixed.assert_ok();
+    let mixed_items = mixed.json();
+    let mixed_arr = mixed_items.as_array().expect("mixed array");
+    assert_eq!(mixed_arr.len(), 1);
+    assert_eq!(mixed_arr[0]["id"], 42);
+
+    // Notification-only batch returns 202 with empty body.
+    let notif_batch = app
+        .post("/api/mcp")
+        .token("ro_key_123")
+        .json(json!([
+            { "jsonrpc": "2.0", "method": "notifications/initialized" },
+            { "jsonrpc": "2.0", "method": "notifications/cancelled" }
+        ]))
+        .await;
+    notif_batch.assert_status(202);
+    assert!(notif_batch.text().is_empty());
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn mcp_validates_request_ids_initialize_and_tool_call_params(
+    app: Application,
+) -> laravel::Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let registry = app.resolve::<McpRegistry>().await;
+    register_test_tools(&registry);
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let call_count_clone = Arc::clone(&call_count);
+    registry.register_tool(
+        "counted_tool",
+        "Counts invocations",
+        true,
+        json!({ "type": "object" }),
+        None,
+        move |_caller, args| {
+            call_count_clone.fetch_add(1, Ordering::SeqCst);
+            async move { Ok(json!({ "received_object": args.is_object() })) }
+        },
+    );
+
+    // Invalid ID types (null, bool, float, array, object) must return 400 -32600 (not 202).
+    for bad_id in [
+        Value::Null,
+        json!(true),
+        json!(1.5),
+        json!([1]),
+        json!({"k": 1}),
+    ] {
+        let res = app
+            .post("/api/mcp")
+            .token("ro_key_123")
+            .json(json!({ "jsonrpc": "2.0", "id": bad_id, "method": "ping" }))
+            .await;
+        res.assert_status(400);
+        assert_eq!(res.json()["error"]["code"], -32600);
+    }
+
+    // Valid string and integer IDs succeed.
+    for good_id in [json!("req-1"), json!(0), json!(-5), json!(99)] {
+        let res = app
+            .post("/api/mcp")
+            .token("ro_key_123")
+            .json(json!({ "jsonrpc": "2.0", "id": good_id, "method": "ping" }))
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["id"], good_id);
+    }
+
+    // Initialize requires protocolVersion, capabilities object, and clientInfo {name, version}.
+    for bad_init_params in [
+        json!({}),
+        json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+        json!({ "protocolVersion": "2025-03-26", "capabilities": [], "clientInfo": { "name": "c", "version": "1" } }),
+        json!({ "protocolVersion": "  ", "capabilities": {}, "clientInfo": { "name": "c", "version": "1" } }),
+    ] {
+        let res = app
+            .post("/api/mcp")
+            .token("ro_key_123")
+            .json(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": bad_init_params
+            }))
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["error"]["code"], -32602);
+    }
+
+    // Valid initialize (including unsupported but syntactically valid protocol version) succeeds.
+    for version in ["2025-03-26", "2024-11-05"] {
+        let res = app
+            .post("/api/mcp")
+            .token("ro_key_123")
+            .json(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": version,
+                    "capabilities": {},
+                    "clientInfo": { "name": "test-client", "version": "1.0.0" }
+                }
+            }))
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["result"]["protocolVersion"], "2025-03-26");
+    }
+
+    // Malformed tools/call payloads must return -32602 and never invoke the handler.
+    for bad_params in [
+        json!({}),
+        json!({ "name": 123 }),
+        json!({ "name": "   " }),
+        json!({ "name": "counted_tool", "arguments": null }),
+        json!({ "name": "counted_tool", "arguments": [1, 2] }),
+        json!({ "name": "counted_tool", "arguments": "oops" }),
+        json!({ "name": "counted_tool", "arguments": 42 }),
+    ] {
+        let res = app
+            .post("/api/mcp")
+            .token("ro_key_123")
+            .json(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": bad_params
+            }))
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["error"]["code"], -32602);
+    }
+    assert_eq!(call_count.load(Ordering::SeqCst), 0);
+
+    // Omitted arguments defaults to empty JSON object and invokes handler.
+    let omitted_args = app
+        .post("/api/mcp")
+        .token("ro_key_123")
+        .json(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "counted_tool" }
+        }))
+        .await;
+    omitted_args.assert_ok();
+    omitted_args.assert_see("received_object");
+    assert_eq!(call_count.load(Ordering::SeqCst), 1);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn oauth_token_distinguishes_unsupported_grant_type_from_invalid_request(
+    app: Application,
+) -> laravel::Result<()> {
+    // Unsupported grant_type without authorization_code fields must return unsupported_grant_type.
+    let unsupported = app
+        .post("/oauth/token")
+        .form(json!({ "grant_type": "client_credentials" }))
+        .await;
+    unsupported.assert_status(400);
+    assert_eq!(unsupported.json()["error"], "unsupported_grant_type");
+
+    // Supported grant_type missing required fields must return invalid_request.
+    let missing_fields = app
+        .post("/oauth/token")
+        .form(json!({ "grant_type": "authorization_code" }))
+        .await;
+    missing_fields.assert_status(400);
+    assert_eq!(missing_fields.json()["error"], "invalid_request");
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn normalized_mcp_path_reserved_paths_annotations_and_llms_urls(
+    app: Application,
+) -> laravel::Result<()> {
+    let mut cfg = app.config().section::<McpConfig>().clone();
+    cfg.rest_base_path = "api/rest".into();
+    cfg.openapi_path = "openapi.json".into();
+
+    for (raw, expected) in [
+        ("", "/api/mcp"),
+        ("/", "/api/mcp"),
+        ("//", "/api/mcp"),
+        ("///", "/api/mcp"),
+        ("mcp", "/mcp"),
+        ("/mcp/", "/mcp"),
+        ("/api/mcp///", "/api/mcp"),
+    ] {
+        cfg.mcp_path = raw.into();
+        assert_eq!(cfg.normalized_mcp_path(), expected, "raw={raw:?}");
+        assert_eq!(cfg.validate_mcp_path().unwrap(), expected);
+    }
+
+    for reserved in [
+        "/llms.txt",
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-protected-resource",
+        "/oauth/register",
+        "/oauth/authorize",
+        "/oauth/token",
+    ] {
+        cfg.mcp_path = reserved.into();
+        assert!(cfg.validate_mcp_path().is_err(), "reserved={reserved}");
+    }
+
+    let registry = McpRegistry::new();
+    registry.register_tool(
+        "overwrite_document",
+        "Overwrites a document",
+        false,
+        json!({ "type": "object" }),
+        None,
+        |_c, _a| async { Ok(Value::Null) },
+    );
+    registry.register_tool_with_annotations(
+        "append_note",
+        "Appends a note",
+        false,
+        json!({ "type": "object" }),
+        laravel_rust_mcp_oauth::ToolAnnotations {
+            read_only_hint: false,
+            destructive_hint: false,
+            open_world_hint: false,
+        },
+        None,
+        |_c, _a| async { Ok(Value::Null) },
+    );
+
+    let overwrite = registry.find_tool("overwrite_document").unwrap();
+    assert!(overwrite.annotations.destructive_hint);
+    assert!(overwrite.annotations.open_world_hint);
+
+    let append = registry.find_tool("append_note").unwrap();
+    assert!(!append.annotations.destructive_hint);
+    assert!(!append.annotations.open_world_hint);
+
+    // Verify /llms.txt URL concatenation normalizes missing leading slashes.
+    cfg.mcp_path = "///".into();
+    let llms = registry.render_llms_txt(&cfg, "https://api.example.test/");
+    assert!(llms.contains("- REST API: `https://api.example.test/api/rest`"));
+    assert!(llms.contains("- OpenAPI: `https://api.example.test/openapi.json`"));
+    cfg.openapi_path = "   ".into();
+    let llms_no_openapi = registry.render_llms_txt(&cfg, "https://api.example.test");
+    assert!(!llms_no_openapi.contains("- OpenAPI:"));
+    Ok(())
+}
+
+fn configure_slash_only_mcp_path() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("CACHE_STORE", "memory"),
+            ("APP_URL", "https://api.example.test"),
+            ("MCP_BASE_URL", "https://api.example.test"),
+            ("MCP_PATH", "///"),
+        ])
+        .with_providers(|providers| {
+            providers.add(McpOAuthServiceProvider);
+        })
+        .create()
+}
+
+#[laravel::test(app = configure_slash_only_mcp_path)]
+async fn slash_only_mcp_path_falls_back_to_default_endpoint(
+    app: Application,
+) -> laravel::Result<()> {
+    let meta = app
+        .get("/.well-known/oauth-protected-resource/api/mcp")
+        .await;
+    meta.assert_ok();
+    assert_eq!(meta.json()["resource"], "https://api.example.test/api/mcp");
+    Ok(())
+}
+
+#[test]
+#[should_panic(expected = "collides with a reserved MCP OAuth route")]
+fn reserved_mcp_path_panics_on_registration() {
+    let _ = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("CACHE_STORE", "memory"),
+            ("MCP_BASE_URL", "https://api.example.test"),
+            ("MCP_PATH", "/llms.txt"),
+        ])
+        .with_providers(|providers| {
+            providers.add(McpOAuthServiceProvider);
+        })
+        .create();
 }

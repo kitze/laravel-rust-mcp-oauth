@@ -28,7 +28,11 @@ impl ServiceProvider for McpOAuthServiceProvider {
     fn register(&self, app: &mut Registrar) {
         app.singleton(async |_| Ok(McpRegistry::new()));
 
-        let mcp_path = app.config().section::<McpConfig>().normalized_mcp_path();
+        let mcp_path = app
+            .config()
+            .section::<McpConfig>()
+            .validate_mcp_path()
+            .unwrap_or_else(|err| panic!("Invalid MCP configuration: {err}"));
         let protected_subpath = format!("/.well-known/oauth-protected-resource{mcp_path}");
 
         app.routing().routes(move |route| {

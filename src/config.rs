@@ -78,19 +78,33 @@ fn path_matches_rule(candidate_path: &str, rule_path: &str) -> bool {
     }
 }
 
+const RESERVED_MCP_PATHS: &[&str] = &[
+    "/llms.txt",
+    "/.well-known/oauth-authorization-server",
+    "/.well-known/oauth-protected-resource",
+    "/oauth/register",
+    "/oauth/authorize",
+    "/oauth/token",
+];
+
 impl McpConfig {
     pub fn normalized_mcp_path(&self) -> String {
-        let trimmed = self.mcp_path.trim();
-        let with_slash = if trimmed.starts_with('/') {
-            trimmed.to_owned()
+        let path = self.mcp_path.trim().trim_matches('/');
+        if path.is_empty() {
+            "/api/mcp".to_owned()
         } else {
-            format!("/{trimmed}")
-        };
-        if with_slash.len() > 1 {
-            with_slash.trim_end_matches('/').to_owned()
-        } else {
-            "/api/mcp".into()
+            format!("/{path}")
         }
+    }
+
+    pub fn validate_mcp_path(&self) -> Result<String, String> {
+        let normalized = self.normalized_mcp_path();
+        if RESERVED_MCP_PATHS.contains(&normalized.as_str()) {
+            return Err(format!(
+                "MCP_PATH '{normalized}' collides with a reserved MCP OAuth route"
+            ));
+        }
+        Ok(normalized)
     }
 
     pub fn effective_code_ttl_secs(&self) -> u64 {
