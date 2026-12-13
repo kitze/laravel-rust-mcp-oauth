@@ -584,7 +584,8 @@ pub async fn authorize_submit(
     }
 
     // 303 See Other ensures browsers switch POST -> GET and never resend api_key.
-    Ok("".with_status(StatusCode::SEE_OTHER)
+    Ok(""
+        .with_status(StatusCode::SEE_OTHER)
         .with_header("location", redirect_url.as_str())
         .with_headers(html_security_headers()))
 }
@@ -633,7 +634,10 @@ pub async fn token(
     };
 
     if payload.grant_type != "authorization_code" {
-        return Ok(oauth_error(StatusCode::BAD_REQUEST, "unsupported_grant_type"));
+        return Ok(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_grant_type",
+        ));
     }
 
     if !is_valid_pkce_verifier(&payload.code_verifier) {
@@ -723,7 +727,8 @@ pub async fn token(
         return Ok(oauth_error(StatusCode::BAD_REQUEST, "invalid_grant"));
     }
 
-    let computed_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(payload.code_verifier.as_bytes()));
+    let computed_challenge =
+        URL_SAFE_NO_PAD.encode(Sha256::digest(payload.code_verifier.as_bytes()));
     let pkce_ok = computed_challenge.len() == sealed_code.code_challenge.len()
         && bool::from(
             computed_challenge
@@ -734,16 +739,13 @@ pub async fn token(
         return Ok(oauth_error(StatusCode::BAD_REQUEST, "invalid_grant"));
     }
 
-    // All credentials and bindings verified — NOW atomically consume code for its remaining TTL.
-    let remaining_ttl = u64::try_from(sealed_code.exp.saturating_sub(now)).unwrap_or(1);
-    if !registry.consume_code(&sealed_code.jti, remaining_ttl).await? {
-        return Ok(oauth_error(StatusCode::BAD_REQUEST, "invalid_grant"));
-    }
-
+    // All credentials and bindings have been verified. Seal the token before
+    // consuming the single-use code so a sealing failure remains retryable.
     let token_ttl = config.effective_token_ttl_secs();
-    let token_exp = now
+    let issued_at = laravel::now().timestamp().as_second();
+    let token_exp = issued_at
         .checked_add(i64::try_from(token_ttl).unwrap_or(28_800))
-        .unwrap_or(now);
+        .unwrap_or(issued_at);
 
     let access_token = seal_access_token(
         &origin,
@@ -753,10 +755,23 @@ pub async fn token(
         token_exp,
     )?;
 
+    // Only the request that atomically consumes the code may return its token.
+    let remaining_ttl = u64::try_from(sealed_code.exp.saturating_sub(now)).unwrap_or(1);
+    if !registry
+        .consume_code(&sealed_code.jti, remaining_ttl)
+        .await?
+    {
+        return Ok(oauth_error(StatusCode::BAD_REQUEST, "invalid_grant"));
+    }
+
+    let expires_in =
+        u64::try_from(token_exp.saturating_sub(laravel::now().timestamp().as_second()))
+            .unwrap_or(0);
+
     Ok(Json(json!({
         "access_token": access_token,
         "token_type": "Bearer",
-        "expires_in": token_ttl,
+        "expires_in": expires_in,
         "scope": sealed_code.scope,
     }))
     .with_headers(cors_headers()))

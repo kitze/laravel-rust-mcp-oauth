@@ -117,8 +117,15 @@ impl McpRegistry {
         F: Fn(String) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = laravel::Result<Option<McpCaller>>> + Send + 'static,
     {
-        let mut guard = self.verifier.write().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(Arc::new(move |key| Box::pin(verifier(key))));
+        let verifier: KeyVerifier = Arc::new(move |key| Box::pin(verifier(key)));
+
+        let old = {
+            let mut guard = self.verifier.write().unwrap_or_else(|e| e.into_inner());
+            guard.replace(verifier)
+        };
+
+        // Captured values may re-enter the registry during destruction.
+        drop(old);
     }
 
     pub async fn verify_api_key(&self, raw_key: &str) -> laravel::Result<Option<McpCaller>> {
@@ -161,9 +168,22 @@ impl McpRegistry {
             handler: Arc::new(move |caller, args| Box::pin(handler(caller, args))),
         });
 
-        let mut tools = self.tools.write().unwrap_or_else(|e| e.into_inner());
-        tools.retain(|existing| existing.name != tool.name);
-        tools.push(tool);
+        let old = {
+            let mut tools = self.tools.write().unwrap_or_else(|e| e.into_inner());
+            let mut old = Vec::new();
+
+            for index in (0..tools.len()).rev() {
+                if tools[index].name == tool.name {
+                    old.push(tools.remove(index));
+                }
+            }
+
+            tools.push(tool);
+            old
+        };
+
+        // Tool handlers may capture values whose destructors re-enter the registry.
+        drop(old);
     }
 
     pub fn tools(&self) -> Vec<Arc<McpTool>> {
@@ -180,7 +200,11 @@ impl McpRegistry {
     }
 
     /// Persists an OAuth client in Laravel's shared cache store with its configured TTL.
-    pub async fn register_client(&self, client: RegisteredClient, ttl_secs: u64) -> laravel::Result<()> {
+    pub async fn register_client(
+        &self,
+        client: RegisteredClient,
+        ttl_secs: u64,
+    ) -> laravel::Result<()> {
         let cache_key = format!("mcp:oauth:client:{}", client.client_id);
         cache::put(&cache_key, &client, Duration::from_secs(ttl_secs.max(1))).await
     }
@@ -288,5 +312,147 @@ impl McpRegistry {
         }
 
         out
+    }
+}
+
+#[cfg(test)]
+mod replacement_regression_tests {
+    use super::*;
+
+    use std::sync::Weak;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Records whether the protected lock was readable when this value
+    /// was destroyed. Weak avoids creating a registry ownership cycle.
+    struct ReadOnDrop<T> {
+        lock: Weak<RwLock<T>>,
+        observed_unlocked: Arc<AtomicBool>,
+    }
+
+    impl<T> ReadOnDrop<T> {
+        fn new(lock: &Arc<RwLock<T>>, observed_unlocked: Arc<AtomicBool>) -> Self {
+            Self {
+                lock: Arc::downgrade(lock),
+                observed_unlocked,
+            }
+        }
+    }
+
+    impl<T> Drop for ReadOnDrop<T> {
+        fn drop(&mut self) {
+            let unlocked = self
+                .lock
+                .upgrade()
+                .is_some_and(|lock| lock.try_read().is_ok());
+
+            self.observed_unlocked.store(unlocked, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn replacing_key_verifier_drops_previous_closure_outside_write_lock() {
+        let registry = McpRegistry::new();
+        let observed_unlocked = Arc::new(AtomicBool::new(false));
+
+        let probe = ReadOnDrop::new(&registry.verifier, Arc::clone(&observed_unlocked));
+
+        registry.set_key_verifier(move |_key| {
+            let _keep_alive = &probe;
+            async { Ok(None) }
+        });
+
+        assert!(
+            !observed_unlocked.load(Ordering::SeqCst),
+            "the original verifier must remain alive until replacement"
+        );
+
+        registry.set_key_verifier(|_key| async { Ok(None) });
+
+        assert!(
+            observed_unlocked.load(Ordering::SeqCst),
+            "the previous verifier must be dropped after releasing the verifier write lock"
+        );
+
+        assert!(
+            registry
+                .verifier
+                .try_read()
+                .expect("verifier lock must remain readable")
+                .is_some(),
+            "the replacement verifier must remain registered"
+        );
+    }
+
+    #[test]
+    fn replacing_tool_drops_previous_handler_outside_write_lock() {
+        let registry = McpRegistry::new();
+        let observed_unlocked = Arc::new(AtomicBool::new(false));
+
+        let probe = ReadOnDrop::new(&registry.tools, Arc::clone(&observed_unlocked));
+
+        registry.register_tool(
+            "example",
+            "Original tool",
+            true,
+            serde_json::json!({ "type": "object" }),
+            None,
+            move |_caller, _args| {
+                let _keep_alive = &probe;
+                async { Ok(Value::Null) }
+            },
+        );
+
+        registry.register_tool(
+            "other",
+            "Unrelated tool",
+            true,
+            serde_json::json!({ "type": "object" }),
+            None,
+            |_caller, _args| async { Ok(Value::Null) },
+        );
+
+        assert!(
+            !observed_unlocked.load(Ordering::SeqCst),
+            "registering an unrelated tool must not destroy the original handler"
+        );
+
+        registry.register_tool(
+            "example",
+            "Replacement tool",
+            true,
+            serde_json::json!({ "type": "object" }),
+            None,
+            |_caller, _args| async { Ok(Value::Null) },
+        );
+
+        assert!(
+            observed_unlocked.load(Ordering::SeqCst),
+            "the previous handler must be dropped after releasing the tools write lock"
+        );
+
+        let tools = registry.tools();
+
+        assert_eq!(
+            tools.len(),
+            2,
+            "replacement must not create duplicate tool registrations"
+        );
+
+        let names = tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            names,
+            ["other", "example"],
+            "replacement must preserve ordering and append the new tool"
+        );
+
+        let replacement = registry
+            .find_tool("example")
+            .expect("replacement tool must be registered");
+
+        assert_eq!(replacement.description, "Replacement tool");
     }
 }
